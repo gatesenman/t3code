@@ -2160,6 +2160,52 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
     }),
   );
 
+  it.effect("shows an MCP elicitation form owned by the global session on the active thread", () =>
+    Effect.gen(function* () {
+      const form = {
+        ...colorForm,
+        sessionID: "global",
+        title: "MCP authorization",
+        metadata: { kind: "mcp-elicitation", server: "gmail" },
+        fields: [
+          {
+            key: "approval_choice",
+            title: "Allow access?",
+            description: "This agent wants to read mail from an external user.",
+            type: "string",
+            options: [
+              { value: "ALLOW_ONCE", label: "Allow once" },
+              { value: "DENY_ONCE", label: "Deny" },
+            ],
+          },
+        ],
+      };
+      const { runtime, thread } = yield* resumed([
+        out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+        promptAccepted,
+        event("form.created", { form }),
+        out("session.form.reply", {
+          sessionID: "global",
+          formID: form.id,
+          answer: { approval_choice: "ALLOW_ONCE" },
+        }),
+        reply("session.form.reply", null),
+        event("session.execution.succeeded", { sessionID: SESSION }),
+      ]);
+      const requested = yield* requestOf(runtime).pipe(Effect.forkScoped);
+      const terminal = yield* terminalOf(runtime).pipe(Effect.forkScoped);
+      yield* runtime.startTurn(turnInput(thread));
+      const request = yield* Fiber.join(requested);
+      assert.equal(request?.nativeRequestRef?.nativeId, form.id);
+      assert.equal(request?.kind, "user_input");
+      yield* runtime.respondToRuntimeRequest({
+        requestId: request!.id,
+        answers: { approval_choice: "ALLOW_ONCE" },
+      });
+      assert.equal((yield* Fiber.join(terminal))?.status, "completed");
+    }),
+  );
+
   it.effect("asks a subagent's permission request on the parent thread's turn", () =>
     Effect.gen(function* () {
       const child = "ses_f0e5aa64cffelFnoQRL0DAA9BH";

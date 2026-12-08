@@ -1053,6 +1053,24 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       return state.active === undefined ? undefined : { state, turn: state.active };
     };
 
+    /**
+     * OpenCode MCP elicitation forms use sessionID "global", not the calling thread
+     * session. Pick a root thread that has an active turn so T3 can show the form;
+     * prefer one with in-flight tools when several are running.
+     */
+    const resolveGlobalFormOwner = (): ThreadState | undefined => {
+      const active = [...threads.values()].filter(
+        (state) =>
+          state.subagent === undefined &&
+          state.active !== undefined &&
+          state.active.awaitingStart !== true,
+      );
+      if (active.length === 0) return undefined;
+      if (active.length === 1) return active[0];
+      const withTools = active.filter((state) => (state.active?.tools.size ?? 0) > 0);
+      return withTools[0] ?? active[0];
+    };
+
     const shellInfo = new Map<string, Shell.Info>();
     const shells = new Map<
       string,
@@ -2718,8 +2736,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             readonly type: "user_input_request";
             readonly questions: ReadonlyArray<OrchestrationV2UserInputQuestion>;
           },
+      // OpenCode MCP forms use sessionID "global"; ownerSessionId is the T3 thread that should show them.
+      ownerSessionId?: string,
     ) {
-      const target = requestTurn(sessionId);
+      const target = requestTurn(ownerSessionId ?? sessionId);
       if (target === undefined) return;
       const { state, turn } = target;
       if ([...pending.values()].some((entry) => entry.native.id === native.id)) return;
@@ -2842,8 +2862,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       );
     });
 
-    const onFormCreated = Effect.fnUntraced(function* (form: NativeForm) {
-      const target = requestTurn(form.sessionID);
+    const onFormCreated = Effect.fnUntraced(function* (form: NativeForm, ownerSessionId?: string) {
+      const target = requestTurn(ownerSessionId ?? form.sessionID);
       if (target === undefined) return;
       const { state } = target;
       const mapped = formQuestions(form);
@@ -2852,6 +2872,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           form.sessionID,
           { type: "form", id: form.id, form },
           { type: "user_input_request", questions: mapped.questions },
+          ownerSessionId,
         );
       }
       // Cancel reports user Stop; record failure here and skip that execution end.
@@ -2888,12 +2909,22 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             : { type: "form", id: asked.form.id },
         );
       }
-      const state = ownerOf(asking);
-      if (state === undefined) return;
-      const target = requestTurn(asking);
+      const globalOwner =
+        asked.type === "form" && asking === "global" ? resolveGlobalFormOwner() : undefined;
+      const state = ownerOf(asking) ?? globalOwner;
+      if (state === undefined) {
+        // Global MCP elicitations never belong to a thread session; cancel so the tool
+        // call fails instead of hanging until the user interrupts.
+        if (asked.type === "form") {
+          yield* stopStaleRequest(asking, { type: "form", id: asked.form.id });
+        }
+        return;
+      }
+      const ownerSessionId = globalOwner?.sessionId;
+      const target = requestTurn(ownerSessionId ?? asking);
       if (target !== undefined && !target.turn.awaitingStart) {
         if (asked.type === "permission") return yield* onPermissionAsked(asked.request);
-        return yield* onFormCreated(asked.form);
+        return yield* onFormCreated(asked.form, ownerSessionId);
       }
       if (state.unsettled || state.active?.awaitingStart === true) {
         yield* stopStaleRequest(
@@ -5750,7 +5781,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             }
             yield* writeRules(state, rootOf(state).policy).pipe(Effect.ignore({ log: true }));
           }
-          const sessionID = Session.ID.make(entry.sessionId);
+          // MCP elicitations reply on session "global"; Session.ID only brands "ses…" ids.
+          const sessionID = (
+            entry.sessionId === "global" ? entry.sessionId : Session.ID.make(entry.sessionId)
+          ) as ReturnType<typeof Session.ID.make>;
           if (native.type === "permission" && decision === "decline") {
             yield* client.session
               .synthetic({
@@ -5775,13 +5809,13 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             : deliver(
                 (answers === undefined || decision === "decline" || decision === "cancel"
                   ? client.session.form.cancel({
-                      sessionID: entry.sessionId,
+                      sessionID,
                       formID: Form.ID.make(native.id),
                       // Without a message OpenCode aborts the step, and a background subagent never reports.
                       ...(asker.subagent === undefined ? {} : { message: DISMISSED }),
                     })
                   : client.session.form.reply({
-                      sessionID: entry.sessionId,
+                      sessionID,
                       formID: Form.ID.make(native.id),
                       answer: formAnswer(native.form, answers),
                     })
