@@ -548,6 +548,45 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
     }),
   );
 
+  it.effect("copies standalone MCP OAuth tokens into the ACP app-data directory", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const temporaryDirectory = yield* fs.makeTempDirectoryScoped();
+      const userHome = path.join(temporaryDirectory, "home");
+      const profileDirectory = path.join(temporaryDirectory, "profile");
+      const cliDir = path.join(userHome, ".gemini", "antigravity-cli");
+      const tokens = JSON.stringify({
+        "http://127.0.0.1:4312/mcp": { access_token: "tok", refresh_token: "ref" },
+      });
+      yield* fs.makeDirectory(cliDir, { recursive: true });
+      yield* fs.writeFileString(path.join(cliDir, "mcp_oauth_tokens.json"), tokens);
+
+      yield* prepareAntigravityProfile({ profileDirectory, userHome });
+      const copied = path.join(profileDirectory, "antigravity-acp", "mcp_oauth_tokens.json");
+      expect(yield* fs.readFileString(copied)).toBe(tokens);
+      // Copy, not a symlink.
+      const linked = yield* fs.readLink(copied).pipe(
+        Effect.as(true),
+        Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(false)),
+        Effect.orElseSucceed(() => false),
+      );
+      expect(linked).toBe(false);
+
+      const updated = JSON.stringify({
+        "http://127.0.0.1:4312/mcp": { access_token: "tok2", refresh_token: "ref2" },
+      });
+      yield* fs.writeFileString(path.join(cliDir, "mcp_oauth_tokens.json"), updated);
+      yield* prepareAntigravityProfile({ profileDirectory, userHome });
+      expect(yield* fs.readFileString(copied)).toBe(updated);
+
+      yield* fs.remove(path.join(cliDir, "mcp_oauth_tokens.json"));
+      yield* prepareAntigravityProfile({ profileDirectory, userHome });
+      // Keep the profile copy when the global file disappears mid-session / between launches.
+      expect(yield* fs.readFileString(copied)).toBe(updated);
+    }),
+  );
+
   it.effect("rewrites the GCP block on every launch and never stores the API key", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

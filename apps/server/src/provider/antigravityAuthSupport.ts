@@ -442,6 +442,37 @@ const copyAntigravityUserConfigFiles = Effect.fn("copyAntigravityUserConfigFiles
   },
 );
 
+/** Copy global MCP OAuth tokens into the ACP app-data dir; do not symlink across processes. */
+const seedAntigravityMcpOAuthTokens = Effect.fn("seedAntigravityMcpOAuthTokens")(function* (input: {
+  readonly profileDirectory: string;
+  readonly userHome: string;
+}): Effect.fn.Return<void, never, FileSystem.FileSystem | Path.Path> {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const source = path.join(input.userHome, ".gemini", "antigravity-cli", "mcp_oauth_tokens.json");
+  const destination = path.join(input.profileDirectory, "antigravity-acp", "mcp_oauth_tokens.json");
+  yield* Effect.gen(function* () {
+    const contents = yield* fs
+      .readFileString(source)
+      .pipe(Effect.orElseSucceed((): string | undefined => undefined));
+    if (contents === undefined) return;
+    const current = yield* fs
+      .readFileString(destination)
+      .pipe(Effect.orElseSucceed((): string | undefined => undefined));
+    if (current === contents) return;
+    yield* fs.makeDirectory(path.dirname(destination), { recursive: true });
+    yield* fs.writeFileString(destination, contents);
+  }).pipe(
+    Effect.catch((error) =>
+      Effect.logWarning("Antigravity MCP OAuth tokens were not copied into the profile.", {
+        destination,
+        source,
+        error,
+      }),
+    ),
+  );
+});
+
 export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(function* (input: {
   readonly profileDirectory: string;
   readonly baseEnv?: NodeJS.ProcessEnv;
@@ -569,6 +600,7 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
   if (platform === "win32") {
     yield* copyAntigravityUserConfigFiles({ profileDirectory: geminiHome, userHome });
   }
+  yield* seedAntigravityMcpOAuthTokens({ profileDirectory: geminiHome, userHome });
   return profile;
 });
 
